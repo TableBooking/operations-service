@@ -3,6 +3,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DataSource, type EntityManager } from 'typeorm';
 import { Clock, calendar, date, fail, lockBooking, lockCatalog, reservationDto, slotParts, states, type Row } from './domain.js';
 import { validateEvent, type Event } from '../messaging/events.js';
+import { depositAllowsConfirmation } from './deposit-policy.js';
 
 @Injectable()
 export class ReservationService {
@@ -36,6 +37,8 @@ export class ReservationService {
       count(*) FILTER(WHERE state='REQUESTED')::int AS requested,
       count(*) FILTER(WHERE state='CONFIRMED')::int AS confirmed,
       count(*) FILTER(WHERE state='CHECKED_IN')::int AS "checkedIn",
+      count(*) FILTER(WHERE state='SEATED')::int AS seated,
+      count(*) FILTER(WHERE state='REJECTED')::int AS rejected,
       count(*) FILTER(WHERE state='COMPLETED')::int AS completed,
       count(*) FILTER(WHERE state='CANCELLED')::int AS cancelled,
       count(*) FILTER(WHERE state='NO_SHOW')::int AS "noShow"
@@ -46,7 +49,8 @@ export class ReservationService {
     const next: Record<string,string> = {confirm:'CONFIRMED',reject:'REJECTED','check-in':'CHECKED_IN',seat:'SEATED',complete:'COMPLETED','no-show':'NO_SHOW',cancel:'CANCELLED'};
     if (!next[action]) fail(400,'INVALID_ACTION','Unknown reservation action');
     if (['reject','cancel'].includes(action) && (typeof input.reason !== 'string' || !input.reason.trim())) fail(400,'REASON_REQUIRED','A nonempty reason is required');
-    if (action === 'confirm' && !input.tableId) fail(400,'TABLE_REQUIRED','Confirmation requires tableId');
+    const tableIds: string[] = input.tableIds ?? (input.tableId ? [input.tableId] : []);
+    if (action === 'confirm' && !tableIds.length) fail(400,'TABLE_REQUIRED','Choose at least one table or private room');
     return this.transaction(id,async tx => {
       const [row] = await tx.query('SELECT * FROM operations.reservations WHERE id=$1 FOR UPDATE',[id]);
       if (!row) fail(404,'RESERVATION_NOT_FOUND','Reservation not found');
@@ -56,12 +60,17 @@ export class ReservationService {
       if (!from[target].includes(row.state)) fail(409,'INVALID_TRANSITION','Transition is not allowed from the current state');
       const c = await calendar(tx,row.slot_id); const now = this.clock.now().getTime();
       if (action === 'confirm') {
+        if (row.deposit_required) {
+          const [deposit] = await tx.query('SELECT * FROM operations.deposit_projection WHERE booking_id=$1',[id]);
+          if (!depositAllowsConfirmation({ deposit_required: true, customer_id: row.customer_id, party_size: row.party_size },deposit)) {
+            fail(409,'DEPOSIT_REQUIRED','The full reservation deposit must be received before confirmation');
+          }
+        }
         if (!c.config.active || now >= c.start.toMillis()) fail(409,'SLOT_CLOSED','Slot is inactive or has started');
-        const [table] = await tx.query(`SELECT t.*,a.active AS area_active FROM operations.dining_tables t
-          JOIN operations.dining_areas a ON a.id=t.area_id WHERE t.id=$1 AND a.restaurant_id=$2 FOR SHARE OF t,a`,[input.tableId,c.rest.id]);
-        if (!table || !table.active || !table.area_active || table.capacity < row.party_size) fail(409,'TABLE_UNAVAILABLE','Table is inactive, missing or too small');
-        await tx.query('INSERT INTO operations.table_allocations(id,booking_id,table_id,slot_id) VALUES($1,$2,$3,$4)',[randomUUID(),id,input.tableId,row.slot_id]);
-        row.table_id = input.tableId;
+        await this.validateSeating(tx,tableIds,row.party_size,c.rest.id);
+        // A stable order plus the unique table/slot index arbitrates concurrent confirmations.
+        for (const tableId of [...tableIds].sort()) await tx.query('INSERT INTO operations.table_allocations(id,booking_id,table_id,slot_id) VALUES($1,$2,$3,$4)',[randomUUID(),id,tableId,row.slot_id]);
+        row.table_id = tableIds[0]; row.table_ids = tableIds;
       }
       if (action === 'cancel' && !this.canCancel(row,c)) fail(409,'CANCELLATION_NOT_ALLOWED','Cancellation deadline has passed');
       if (action === 'check-in' && (now < c.start.minus({minutes:c.rest.checkin_early_minutes}).toMillis() || now > c.start.plus({minutes:c.rest.no_show_after_minutes}).toMillis())) fail(409,'CHECKIN_WINDOW_CLOSED','Outside the check-in time window');
@@ -71,11 +80,20 @@ export class ReservationService {
         if (!allocation || input.tableId && input.tableId !== row.table_id) fail(409,'TABLE_MISMATCH','Seat requires the allocated table');
       }
       await this.change(tx,row,target,actor,input.reason ?? null,correlationId);
-      return {bookingId:row.id,state:row.state,version:row.aggregate_version,...(row.table_id ? {tableId:row.table_id}: {})};
+      return {bookingId:row.id,state:row.state,version:row.aggregate_version,tableIds:row.table_ids ?? [],...(row.table_id ? {tableId:row.table_id}: {})};
     });
   }
   private canCancel(row: Row, c: Awaited<ReturnType<typeof calendar>>): boolean {
     return ['REQUESTED','CONFIRMED'].includes(row.state) && this.clock.now().getTime() < c.start.minus({minutes:c.rest.cancel_before_minutes}).toMillis();
+  }
+  private async validateSeating(tx: EntityManager, ids: string[], partySize: number, restaurantId: string) {
+    if (!ids.length || ids.length > partySize || new Set(ids).size !== ids.length) fail(400,'INVALID_SEATING','Choose unique tables, no more than the number of guests');
+    const tables: Row[] = await tx.query(`SELECT t.*,a.active AS area_active FROM operations.dining_tables t
+      JOIN operations.dining_areas a ON a.id=t.area_id WHERE t.id=ANY($1::text[]) AND a.restaurant_id=$2 ORDER BY t.id FOR SHARE OF t,a`,[ids,restaurantId]);
+    if (tables.length !== ids.length || tables.some(t => !t.active || !t.area_active)
+      || tables.reduce((sum,t) => sum+t.capacity,0) < partySize) fail(409,'TABLE_UNAVAILABLE','Selected seating is missing, closed or too small');
+    if (tables.some(t => t.floor !== tables[0].floor || t.area_id !== tables[0].area_id)
+      || tables.length > 1 && tables.some(t => t.area_id === 'private')) fail(409,'INCOMPATIBLE_TABLES','Choose tables in one area on the same floor, or one private room');
   }
   private async outbox(tx: EntityManager, event: Event) {
     validateEvent(event);
@@ -85,24 +103,38 @@ export class ReservationService {
     return {eventId:randomUUID(),eventType:type,schemaVersion:1,aggregateId:id,...(version ? {aggregateVersion:version}:{}),
       occurredAt:this.clock.now().toISOString(),producer:'operations-service',correlationId,data};
   }
-  private async emitState(tx: EntityManager, row: Row, previous: string|null, actor: string, reason: string|null, correlationId: string, commandId?: string) {
+  private async emitState(tx: EntityManager, row: Row, previous: string|null, actor: string, reason: string|null, correlationId: string, commandId?: string, slotStartsAt?: string) {
     const event = this.event('booking.state-changed.v1',row.id,correlationId,{previousState:previous,state:row.state,customerId:row.customer_id,
-      email:row.contact_email,slotId:row.slot_id,partySize:row.party_size,tableId:row.table_id,actorId:actor,reason,...(commandId ? {commandId}:{})},row.aggregate_version);
+      email:row.contact_email,slotId:row.slot_id,partySize:row.party_size,tableId:row.table_id,tableIds:row.table_ids ?? [],actorId:actor,reason,...(commandId ? {commandId}:{}),...(slotStartsAt ? {slotStartsAt}:{})},row.aggregate_version);
     await this.outbox(tx,event); return event;
   }
   private async change(tx: EntityManager, row: Row, state: string, actor: string, reason: string|null, correlationId: string, commandId?: string) {
     const previous = row.state; row.state=state; row.aggregate_version++;
-    await tx.query('UPDATE operations.reservations SET state=$2,aggregate_version=$3,table_id=$4,updated_at=$5 WHERE id=$1',[row.id,state,row.aggregate_version,row.table_id,this.clock.now()]);
+    await tx.query('UPDATE operations.reservations SET state=$2,aggregate_version=$3,table_id=$4,updated_at=$5,table_ids=$6 WHERE id=$1',[row.id,state,row.aggregate_version,row.table_id,this.clock.now(),row.table_ids ?? []]);
     if (['CANCELLED','NO_SHOW'].includes(state)) await tx.query('UPDATE operations.table_allocations SET released_at=$2 WHERE booking_id=$1 AND released_at IS NULL',[row.id,this.clock.now()]);
     return this.emitState(tx,row,previous,actor,reason,correlationId,commandId);
   }
   async receive(value: unknown) {
     validateEvent(value); const event = value;
-    if (!['booking.requested.v1','booking.cancel-requested.v1'].includes(event.eventType)) fail(400,'INVALID_EVENT_TYPE','Operations consumes Booking commands only');
+    if (!['booking.requested.v1','booking.cancel-requested.v1','payment.deposit-updated.v1'].includes(event.eventType)) fail(400,'INVALID_EVENT_TYPE','Unexpected Operations event');
+    if (event.producer !== (event.eventType === 'payment.deposit-updated.v1' ? 'payment-service' : 'booking-service')) fail(400,'INVALID_EVENT_PRODUCER','Unexpected event producer');
     return this.transaction(event.aggregateId,async tx => {
       const inbox = await tx.query('INSERT INTO operations.inbox_events(event_id,aggregate_id) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING event_id',[event.eventId,event.aggregateId]);
       if (!inbox.length) return;
-      if (event.eventType === 'booking.cancel-requested.v1') {
+      if (event.eventType === 'payment.deposit-updated.v1') {
+        const updated = await tx.query(`INSERT INTO operations.deposit_projection(booking_id,customer_id,party_size,amount_vnd,status,aggregate_version,updated_at)
+          VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(booking_id) DO UPDATE SET status=EXCLUDED.status,
+          aggregate_version=EXCLUDED.aggregate_version,updated_at=EXCLUDED.updated_at
+          WHERE deposit_projection.aggregate_version < EXCLUDED.aggregate_version
+            AND deposit_projection.customer_id=EXCLUDED.customer_id AND deposit_projection.party_size=EXCLUDED.party_size
+            AND deposit_projection.amount_vnd=EXCLUDED.amount_vnd RETURNING booking_id`,
+        [event.aggregateId,event.data.customerId,event.data.partySize,event.data.amountVnd,event.data.status,event.aggregateVersion,event.occurredAt]);
+        const [row] = await tx.query('SELECT * FROM operations.reservations WHERE id=$1 FOR UPDATE',[event.aggregateId]);
+        if (row && (row.customer_id !== event.data.customerId || row.party_size !== event.data.partySize)) fail(400,'DEPOSIT_OWNER_MISMATCH','Deposit does not match the reservation');
+        if (updated.length && row?.deposit_required && row.state === 'REQUESTED' && event.data.status === 'EXPIRED') {
+          await this.change(tx,row,'REJECTED','payment-service','DEPOSIT_EXPIRED',event.correlationId);
+        }
+      } else if (event.eventType === 'booking.cancel-requested.v1') {
         const [processed] = await tx.query('SELECT * FROM operations.processed_commands WHERE command_id=$1',[event.data.commandId]);
         if (processed) {
           if (processed.booking_id !== event.aggregateId || processed.result.customerId !== event.data.customerId) fail(400,'COMMAND_COLLISION','Command ID already belongs to another request');
@@ -122,10 +154,16 @@ export class ReservationService {
           return;
         }
         const c = await calendar(tx,event.data.slotId);
-        if (!c.config.active || c.start.toMillis() <= this.clock.now().getTime()) fail(409,'SLOT_CLOSED','Requested slot is not bookable');
-        const [row] = await tx.query(`INSERT INTO operations.reservations(id,customer_id,contact_email,contact_phone,slot_id,party_size,note,state,aggregate_version)
-          VALUES($1,$2,$3,$4,$5,$6,$7,'REQUESTED',1) RETURNING *`,[event.aggregateId,event.data.customerId,event.data.email,event.data.contactPhone ?? null,event.data.slotId,event.data.partySize,event.data.note ?? '']);
-        await this.emitState(tx,row,null,'booking-service',null,event.correlationId);
+        const slotClosed = !c.config.active || c.start.toMillis() <= this.clock.now().getTime();
+        const requested = event.data.requestedTableIds ?? [];
+        // Requests are preferences, not holds; availability is authoritative at confirmation.
+        const [row] = await tx.query(`INSERT INTO operations.reservations(id,customer_id,contact_email,contact_phone,slot_id,party_size,note,state,aggregate_version,requested_table_ids,deposit_required)
+          VALUES($1,$2,$3,$4,$5,$6,$7,'REQUESTED',1,$8,$9) RETURNING *`,[event.aggregateId,event.data.customerId,event.data.email,event.data.contactPhone ?? null,event.data.slotId,event.data.partySize,event.data.note ?? '',requested,event.data.depositRequired === true]);
+        await this.emitState(tx,row,null,'booking-service',null,event.correlationId,undefined,c.start.toUTC().toISO()!);
+        if (slotClosed) await this.change(tx,row,'REJECTED','operations-service','SLOT_CLOSED',event.correlationId);
+        const [deposit] = await tx.query('SELECT * FROM operations.deposit_projection WHERE booking_id=$1',[row.id]);
+        if (deposit && (deposit.customer_id !== row.customer_id || deposit.party_size !== row.party_size)) fail(400,'DEPOSIT_OWNER_MISMATCH','Deposit does not match the reservation');
+        if (row.state === 'REQUESTED' && row.deposit_required && deposit?.status === 'EXPIRED') await this.change(tx,row,'REJECTED','payment-service','DEPOSIT_EXPIRED',event.correlationId);
         const pending = await tx.query('SELECT * FROM operations.pending_cancellations WHERE booking_id=$1 ORDER BY received_at,command_id',[row.id]);
         for (const p of pending) {
           const command = p.event_payload ?? this.event('booking.cancel-requested.v1',row.id,event.correlationId,{commandId:p.command_id,customerId:p.customer_id});

@@ -27,6 +27,9 @@ export const DiningTable = new EntitySchema({
     id: { type: 'text', primary: true }, areaId: { name: 'area_id', type: 'text' },
     name: { type: 'text', nullable: true }, capacity: { type: 'int' },
     active: { type: 'boolean', default: true },
+    floor: { type: 'int', default: 1 },
+    planX: { name: 'plan_x', type: 'int', nullable: true },
+    planY: { name: 'plan_y', type: 'int', nullable: true },
   },
 });
 export const ServiceSlotConfig = new EntitySchema({
@@ -48,7 +51,10 @@ export const Reservation = new EntitySchema({
     slotId: { name: 'slot_id', type: 'text' }, partySize: { name: 'party_size', type: 'int' },
     note: { type: 'text', default: '' }, state: { type: 'text' },
     aggregateVersion: { name: 'aggregate_version', type: 'int' },
+    depositRequired: { name: 'deposit_required', type: 'boolean', default: false },
     tableId: { name: 'table_id', type: 'text', nullable: true },
+    tableIds: { name: 'table_ids', type: 'text', array: true, default: '{}' },
+    requestedTableIds: { name: 'requested_table_ids', type: 'text', array: true, default: '{}' },
     createdAt: { name: 'created_at', type: 'timestamptz', createDate: true },
     updatedAt: { name: 'updated_at', type: 'timestamptz', updateDate: true },
   },
@@ -56,7 +62,7 @@ export const Reservation = new EntitySchema({
 export const TableAllocation = new EntitySchema({
   name: 'TableAllocation', tableName: 'table_allocations',
   columns: {
-    id: { type: 'uuid', primary: true }, bookingId: { name: 'booking_id', type: 'uuid', unique: true },
+    id: { type: 'uuid', primary: true }, bookingId: { name: 'booking_id', type: 'uuid' },
     tableId: { name: 'table_id', type: 'text' }, slotId: { name: 'slot_id', type: 'text' },
     allocatedAt: { name: 'allocated_at', type: 'timestamptz', createDate: true },
     releasedAt: { name: 'released_at', type: 'timestamptz', nullable: true },

@@ -366,6 +366,32 @@
           "active": {
             "type": "boolean",
             "example": true
+          },
+          "floor": {
+            "type": "integer",
+            "enum": [
+              1,
+              2
+            ]
+          },
+          "x": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "y": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 680
+          },
+          "privateRoom": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
@@ -519,6 +545,74 @@
           "note": {
             "type": "string",
             "example": "Tham khảo, không giữ bàn"
+          },
+          "bookingOpen": {
+            "type": "boolean"
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "example": "T02"
+                },
+                "areaId": {
+                  "type": "string",
+                  "example": "main"
+                },
+                "name": {
+                  "type": "string",
+                  "example": "Bàn số 2"
+                },
+                "capacity": {
+                  "type": "integer",
+                  "example": 4,
+                  "minimum": 1
+                },
+                "active": {
+                  "type": "boolean",
+                  "example": true
+                },
+                "floor": {
+                  "type": "integer",
+                  "enum": [
+                    1,
+                    2
+                  ]
+                },
+                "x": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 1000
+                },
+                "y": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 680
+                },
+                "privateRoom": {
+                  "type": "boolean"
+                },
+                "available": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "areaId",
+                "capacity",
+                "active"
+              ]
+            }
           }
         },
         "additionalProperties": false,
@@ -645,6 +739,13 @@
             "type": "string",
             "example": "2026-11-10T11:30:00+07:00",
             "format": "date-time"
+          },
+          "contactPhone": {
+            "type": "string",
+            "maxLength": 30
+          },
+          "depositRequired": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
@@ -812,6 +913,42 @@
             "type": "string",
             "example": "2026-11-10T11:30:00+07:00",
             "format": "date-time"
+          },
+          "email": {
+            "type": "string",
+            "format": "email"
+          },
+          "contactPhone": {
+            "type": "string",
+            "maxLength": 30
+          },
+          "note": {
+            "type": "string"
+          },
+          "tableIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "\\S"
+            },
+            "maxItems": 12,
+            "uniqueItems": true
+          },
+          "requestedTableIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "\\S"
+            },
+            "maxItems": 12,
+            "uniqueItems": true
+          },
+          "depositRequired": {
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
@@ -858,6 +995,18 @@
           "reason": {
             "type": "string",
             "example": "Khách không đến"
+          },
+          "tableIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "\\S"
+            },
+            "maxItems": 12,
+            "uniqueItems": true,
+            "minItems": 1
           }
         },
         "additionalProperties": false,
@@ -895,6 +1044,17 @@
           "tableId": {
             "type": "string",
             "example": "T02"
+          },
+          "tableIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "pattern": "\\S"
+            },
+            "maxItems": 12,
+            "uniqueItems": true
           }
         },
         "additionalProperties": false,
@@ -1256,6 +1416,14 @@
           "noShow": {
             "type": "integer",
             "example": 1,
+            "minimum": 0
+          },
+          "seated": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rejected": {
+            "type": "integer",
             "minimum": 0
           }
         },

@@ -47,12 +47,17 @@ export async function lockBooking(tx: EntityManager, bookingId: string): Promise
 }
 export function reservationDto(row: Row): Row {
   return { bookingId: row.id, customerId: row.customer_id, slotId: row.slot_id,
+    email: row.contact_email, note: row.note,
+    ...(row.contact_phone == null ? {} : { contactPhone: row.contact_phone }),
     partySize: row.party_size, state: row.state, version: row.aggregate_version,
+    depositRequired: row.deposit_required ?? false,
+    requestedTableIds: row.requested_table_ids ?? [], tableIds: row.table_ids ?? (row.table_id ? [row.table_id] : []),
     ...(row.table_id ? { tableId: row.table_id } : {}),
     createdAt: new Date(row.created_at).toISOString(), updatedAt: new Date(row.updated_at).toISOString() };
 }
 export function tableDto(row: Row): Row {
-  return { id: row.id, areaId: row.area_id, ...(row.name !== null ? { name: row.name } : {}), capacity: row.capacity, active: row.active };
+  return { id: row.id, areaId: row.area_id, ...(row.name !== null ? { name: row.name } : {}), capacity: row.capacity, active: row.active,
+    floor: row.floor, x: row.plan_x, y: row.plan_y, privateRoom: row.area_id === 'private' };
 }
 export const areaDto = (row: Row) => ({ id: row.id, name: row.name, active: row.active });
 export const configDto = (row: Row) => ({ code: row.code, startsAtLocal: row.starts_at_local.slice(0,5), endsAtLocal: row.ends_at_local.slice(0,5), active: row.active });

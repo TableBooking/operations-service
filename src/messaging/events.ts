@@ -3,12 +3,13 @@ import requested from '../contracts/booking.requested.v1.schema.json' with { typ
 import cancelled from '../contracts/booking.cancel-requested.v1.schema.json' with { type: 'json' };
 import changed from '../contracts/booking.state-changed.v1.schema.json' with { type: 'json' };
 import rejected from '../contracts/booking.cancellation-rejected.v1.schema.json' with { type: 'json' };
+import deposit from '../contracts/payment.deposit-updated.v1.schema.json' with { type: 'json' };
 import { fail, type Row } from '../operations/domain.js';
 const require = createRequire(import.meta.url);
 const Ajv2020 = require('ajv/dist/2020').default;
 const ajv = new Ajv2020({ strict: false, allErrors: true });
 require('ajv-formats')(ajv);
-const validators = new Map([requested,cancelled,changed,rejected].map(schema => [schema.title, ajv.compile(schema)]));
+const validators = new Map([requested,cancelled,changed,rejected,deposit].map(schema => [schema.title, ajv.compile(schema)]));
 export interface Event {
   eventId: string; eventType: string; schemaVersion: 1; aggregateId: string;
   aggregateVersion?: number; occurredAt: string; producer: string;

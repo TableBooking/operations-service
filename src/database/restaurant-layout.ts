@@ -1,0 +1,20 @@
+// Coordinates use the shared 1000 × 680 restaurant plan.
+export const restaurantLayout = [
+  { id: 'T01', area: 'main', name: 'Window table 1', capacity: 2, floor: 1, x: 430, y: 285 },
+  { id: 'T02', area: 'main', name: 'Window table 2', capacity: 4, floor: 1, x: 570, y: 285 },
+  { id: 'T03', area: 'main', name: 'Family table', capacity: 6, floor: 1, x: 730, y: 285 },
+  { id: 'T04', area: 'garden', name: 'Garden table 1', capacity: 4, floor: 1, x: 120, y: 265 },
+  { id: 'T05', area: 'garden', name: 'Garden table 2', capacity: 2, floor: 1, x: 265, y: 265 },
+  { id: 'T06', area: 'garden', name: 'Garden table 3', capacity: 4, floor: 1, x: 120, y: 430 },
+  { id: 'T07', area: 'garden', name: 'Garden table 4', capacity: 6, floor: 1, x: 265, y: 430 },
+  { id: 'T08', area: 'main', name: 'Dining table 8', capacity: 4, floor: 1, x: 430, y: 440 },
+  { id: 'T09', area: 'main', name: 'Dining table 9', capacity: 4, floor: 1, x: 570, y: 440 },
+  { id: 'T10', area: 'main', name: 'Dining table 10', capacity: 6, floor: 1, x: 730, y: 440 },
+  { id: 'T11', area: 'main', name: 'Upstairs window table 1', capacity: 2, floor: 2, x: 145, y: 440 },
+  { id: 'T12', area: 'main', name: 'Upstairs window table 2', capacity: 4, floor: 2, x: 325, y: 440 },
+  { id: 'T13', area: 'main', name: 'Upstairs dining table 1', capacity: 4, floor: 2, x: 505, y: 440 },
+  { id: 'T14', area: 'main', name: 'Upstairs dining table 2', capacity: 6, floor: 2, x: 705, y: 440 },
+  { id: 'P01', area: 'private', name: 'Olive room', capacity: 8, floor: 1, x: 685, y: 125 },
+  { id: 'P02', area: 'private', name: 'Jasmine room', capacity: 12, floor: 2, x: 215, y: 160 },
+  { id: 'P03', area: 'private', name: 'Orchid room', capacity: 12, floor: 2, x: 610, y: 160 },
+];

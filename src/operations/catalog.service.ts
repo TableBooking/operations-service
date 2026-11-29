@@ -25,12 +25,20 @@ export class CatalogService {
   }
   async availability(day: string, code: string, size: number) {
     const c = await calendar(this.db.manager, `${date(day)}-${code}`);
-    const [{count}] = await this.db.query(`SELECT count(*)::int AS count FROM operations.dining_tables t
-      JOIN operations.dining_areas a ON a.id=t.area_id
-      WHERE t.active AND a.active AND a.restaurant_id=$3 AND t.capacity >= $1
-      AND NOT EXISTS(SELECT 1 FROM operations.table_allocations x WHERE x.table_id=t.id AND x.slot_id=$2 AND x.released_at IS NULL)`, [size,`${day}-${code}`,c.rest.id]);
-    const availableTableCount = c.config.active && c.start.toMillis() > this.clock.now().getTime() ? count : 0;
-    return {date:day, slotCode:code, partySize:size, available:availableTableCount > 0, availableTableCount, note:'Advisory only; no table is held until confirmation'};
+    const rows = await this.db.query(`SELECT t.*, a.active AS area_active,
+      NOT EXISTS(SELECT 1 FROM operations.table_allocations x WHERE x.table_id=t.id AND x.slot_id=$1 AND x.released_at IS NULL) AS unallocated
+      FROM operations.dining_tables t JOIN operations.dining_areas a ON a.id=t.area_id
+      WHERE a.restaurant_id=$2 ORDER BY t.floor,t.id`, [`${day}-${code}`,c.rest.id]);
+    const bookingOpen = c.config.active && c.start.toMillis() > this.clock.now().getTime();
+    const tables = rows.map((t: Row) => ({ ...tableDto(t), available: Boolean(bookingOpen && t.active && t.area_active && t.unallocated) }));
+    const availableTableCount = tables.filter((t: Row) => t.available && t.capacity >= size).length;
+    const groups = new Map<string,number>();
+    for (const t of tables) if (t.available && !t.privateRoom) {
+      const key = `${t.areaId}:${t.floor}`;
+      groups.set(key,(groups.get(key) ?? 0)+t.capacity);
+    }
+    return {date:day, slotCode:code, partySize:size, available:availableTableCount > 0 || [...groups.values()].some(capacity => capacity >= size),
+      availableTableCount, bookingOpen, tables, note:'Advisory only; selected seating is held when the restaurant confirms'};
   }
   async mutate(kind: 'areas'|'tables'|'slot-configs', id: string | undefined, data: Row) {
     return this.db.transaction(async tx => {

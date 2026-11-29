@@ -1,16 +1,12 @@
 import { HttpException, Inject, Injectable, Logger, type OnApplicationBootstrap, type OnApplicationShutdown } from '@nestjs/common';
 import { DataSource } from 'typeorm';
-import { connect, type Channel, type ChannelModel, type ConfirmChannel, type ConsumeMessage } from 'amqplib';
+import { connect, type ChannelModel, type ConfirmChannel, type ConsumeMessage } from 'amqplib';
 import { randomUUID } from 'node:crypto';
 import { environment } from '../config/runtime.js';
 import { ReservationService } from '../operations/reservation.service.js';
 import { fail } from '../operations/domain.js';
+import { declareOperationsTopology } from './topology.js';
 
-export const lifecycleBindings: Record<string,string[]> = {
-  'booking.lifecycle.q':['booking.state-changed.v1','booking.cancellation-rejected.v1'],
-  'tracking.lifecycle.q':['booking.state-changed.v1'],
-  'notification.lifecycle.q':['booking.state-changed.v1'],
-};
 export async function publish(channel: ConfirmChannel, exchange: string, routingKey: string, payload: Buffer, headers: Record<string,any> = {}): Promise<void> {
   const messageId = randomUUID();
   return new Promise((resolve,reject) => {
@@ -47,21 +43,6 @@ export class MessagingService implements OnApplicationBootstrap, OnApplicationSh
   onApplicationBootstrap() {
     this.timer = setInterval(() => { if (!this.work) this.work = this.tick().finally(() => { this.work=undefined; }); },1000);
   }
-  private async topology(channel: Channel) {
-    const ex = environment.RABBITMQ_EXCHANGE;
-    await channel.assertExchange(ex,'topic',{durable:true});
-    await channel.assertExchange('restaurant.dlx','topic',{durable:true});
-    await channel.assertExchange('restaurant.retry','topic',{durable:true});
-    for (const [queue,keys] of Object.entries({[environment.RABBITMQ_QUEUE]:['booking.requested.v1','booking.cancel-requested.v1'],...lifecycleBindings})) {
-      await channel.assertQueue(`${queue}.dlq`,{durable:true});
-      await channel.bindQueue(`${queue}.dlq`,'restaurant.dlx',`${queue}.dlq`);
-      await channel.assertQueue(queue,{durable:true,arguments:{'x-dead-letter-exchange':'restaurant.dlx','x-dead-letter-routing-key':`${queue}.dlq`}});
-      for (const key of keys) await channel.bindQueue(queue,ex,key);
-    }
-    const retry = `${environment.RABBITMQ_QUEUE}.retry`;
-    await channel.assertQueue(retry,{durable:true,arguments:{'x-message-ttl':5000,'x-dead-letter-exchange':ex}});
-    for (const key of ['booking.requested.v1','booking.cancel-requested.v1']) await channel.bindQueue(retry,'restaurant.retry',key);
-  }
   private async open() {
     await this.connection?.close().catch(() => {});
     const connection = await connect(environment.RABBITMQ_URL,{timeout:5000});
@@ -71,7 +52,7 @@ export class MessagingService implements OnApplicationBootstrap, OnApplicationSh
     const publisher = await connection.createConfirmChannel();
     publisher.on('error',() => {});
     publisher.on('close',() => { this.connected=false; });
-    await this.topology(publisher);
+    await declareOperationsTopology(publisher,environment.RABBITMQ_EXCHANGE,environment.RABBITMQ_QUEUE);
     const consumer = await connection.createConfirmChannel();
     consumer.on('error',() => {});
     consumer.on('close',() => { this.connected=false; });
@@ -83,13 +64,16 @@ export class MessagingService implements OnApplicationBootstrap, OnApplicationSh
       this.inflight.add(job);
     },{noAck:false});
     this.consumerTag=result.consumerTag; this.connected=true;
-    this.logger.log('Operations consumer and durable lifecycle queues ready');
+    this.logger.log('Operations consumer and its durable request/retry/DLQ queues ready');
   }
   private async handle(channel: ConfirmChannel, msg: ConsumeMessage) {
     try {
       let event: any;
       try { event=JSON.parse(msg.content.toString('utf8')); } catch { fail(400,'INVALID_EVENT','Invalid JSON message'); }
-      if (event?.eventType !== msg.fields.routingKey) fail(400,'INVALID_EVENT','Routing key must match eventType');
+      const retryCount = msg.properties.headers?.['x-operations-retries'];
+      const returnedFromRetry = msg.fields.routingKey === environment.RABBITMQ_QUEUE
+        && Number.isInteger(retryCount) && retryCount > 0;
+      if (event?.eventType !== msg.fields.routingKey && !returnedFromRetry) fail(400,'INVALID_EVENT','Routing key must match eventType or the consumer retry queue');
       await this.reservations.receive(event);
       channel.ack(msg);
       this.logger.log(JSON.stringify({code:'EVENT_PROCESSED',eventId:event.eventId,bookingId:event.aggregateId,correlationId:event.correlationId}));
@@ -99,7 +83,7 @@ export class MessagingService implements OnApplicationBootstrap, OnApplicationSh
       const poison = error instanceof HttpException && error.getStatus() < 500;
       try {
         await publish(channel,poison || tries >= 3 ? 'restaurant.dlx' : 'restaurant.retry',
-          poison || tries >= 3 ? `${environment.RABBITMQ_QUEUE}.dlq` : msg.fields.routingKey,msg.content,
+          environment.RABBITMQ_QUEUE,msg.content,
           {...msg.properties.headers,'x-operations-retries':tries+1});
         channel.ack(msg);
       } catch {

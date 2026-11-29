@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "payment.deposit-updated.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["eventId", "eventType", "schemaVersion", "aggregateId", "aggregateVersion", "occurredAt", "producer", "correlationId", "data"],
+  "properties": {
+    "eventId": { "type": "string", "format": "uuid" },
+    "eventType": { "const": "payment.deposit-updated.v1" },
+    "schemaVersion": { "const": 1 },
+    "aggregateId": { "type": "string", "format": "uuid" },
+    "aggregateVersion": { "type": "integer", "minimum": 1 },
+    "occurredAt": { "type": "string", "format": "date-time" },
+    "producer": { "const": "payment-service" },
+    "correlationId": { "type": "string", "format": "uuid" },
+    "data": {
+      "type": "object", "additionalProperties": false,
+      "required": ["customerId", "partySize", "amountVnd", "status"],
+      "properties": {
+        "customerId": { "type": "string", "format": "uuid" },
+        "partySize": { "type": "integer", "minimum": 1, "maximum": 12 },
+        "amountVnd": { "type": "integer", "minimum": 1 },
+        "status": { "enum": ["PENDING", "PAID", "EXPIRED", "CANCELLED"] }
+      }
+    }
+  }
+}

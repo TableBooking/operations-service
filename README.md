@@ -67,7 +67,7 @@ Gateway dev hiện có: docker start tablebooking-gateway-dev. Đích gateway co
 - RABBITMQ_EXCHANGE=restaurant.events; RABBITMQ_QUEUE=operations.requests.q.
 - .env, private keys, node_modules, dist không được commit hoặc đưa vào gói source. Service chỉ dùng public key.
 
-Project Supabase mới: tạo login/schema theo quyền riêng, đặt URL và CA, rồi db:migrate và db:seed. Seed idempotent chỉ tạo rest-001, main/garden, T01–T04, lunch/dinner; không tạo booking giả. Không chạy schema baseline để nâng cấp dữ liệu V1.
+Project Supabase mới: tạo login/schema theo quyền riêng, đặt URL và CA, rồi db:migrate và db:seed. Seed idempotent tạo rest-001, main/garden/private, T01–T04, P01/P02 và lunch/dinner; không tạo booking giả. P01 là phòng riêng 10 chỗ, P02 là phòng riêng 12 chỗ; mỗi phòng là một resource phân chỗ độc quyền trong ca, dùng cùng cơ chế chống trùng bàn. Chạy lại seed chỉ thêm bản ghi còn thiếu, giữ nguyên cấu hình và reservation hiện có; không reset database. Không chạy schema baseline để nâng cấp dữ liệu V1.
 
 Migration 2 bổ sung event_payload JSONB và index received_at cho pending_cancellations; giữ metadata/correlation của lệnh hủy đến trước booking. Không xóa hoặc đổi bảng nghiệp vụ đã có.
 
@@ -99,7 +99,7 @@ Action: confirm, reject, check-in, seat, complete, no-show, cancel. Tất cả c
 {"expectedVersion":1,"tableId":"T02"}
 ~~~
 
-GET list trả {data,meta}; reservation dùng bookingId, version, customerId, slotId, partySize, state và tableId khi có. Không lộ email/phone trong response ngoài contract. Optional field null được bỏ khi schema yêu cầu string.
+GET list trả {data,meta}; reservation dùng bookingId, version, customerId, slotId, partySize, state, email, note và contactPhone/tableId khi có. Các thông tin liên hệ và yêu cầu của khách chỉ được trả trên API Operations bảo vệ cho STAFF/MANAGER, theo contract V2 cập nhật. Optional field null được bỏ khi schema yêu cầu string. Stats summary đếm đủ tám trạng thái, gồm seated và rejected; tổng các counter bằng total.
 
 Body được validate bằng schema trích từ OpenAPI; từ chối field lạ. PATCH nhận cả body đầy đủ hoặc partial; id/code nếu có phải khớp path. Page/limit >= 1, limit tối đa 100. Lỗi có {code,message,correlationId,details?}; stale version/trùng bàn/trạng thái sai là 409; thiếu/sai JWT 401; sai role 403. Không trả SQL/credential ra response.
 
@@ -133,11 +133,13 @@ Produce:
 Giữ data.email của event và contact_email của DB đúng mapping V2. Không gọi HTTP Booking/Auth/Notification trong transaction nghiệp vụ.
 
 Topology durable:
-- restaurant.events (topic), restaurant.retry, restaurant.dlx.
+- restaurant.events (topic), restaurant.retry và restaurant.dlx (direct).
 - operations.requests.q bind hai command; retry queue TTL 5 giây; operations.requests.q.dlq.
 - booking.lifecycle.q nhận state + cancellation result.
 - tracking.lifecycle.q và notification.lifecycle.q nhận state, là queue riêng.
-- Lifecycle queues được provision trước khi publish, kể cả consumer khác chưa chạy. Khi ghép broker có sẵn, các bên phải thống nhất tên, bindings và DLX arguments; không xóa queue để xử lý lỗi PRECONDITION_FAILED.
+- Infrastructure provision lifecycle queues trước khi publish, kể cả consumer khác chưa chạy. Operations chỉ redeclare request/retry/DLQ của chính mình để dùng được tài khoản giới hạn quyền. Retry/DLQ bind với routing key `operations.requests.q`; retry TTL dead-letter qua default exchange trở về queue chính. Khi ghép broker có sẵn, các bên phải thống nhất tên, bindings và DLX arguments; không xóa queue để xử lý lỗi PRECONDITION_FAILED.
+
+Chạy cùng Auth, Gateway và Booking bằng [overlay Infrastructure](../infrastructure/PLATFORM.md): `npm run platform:up` từ thư mục Infrastructure. Cấu hình dùng database local riêng, giữ TLS/CA verification và không sửa `.env` Supabase. Nếu chạy Operations độc lập, cần provision các lifecycle queue/binding bằng Infrastructure trước để lifecycle outbox routable.
 
 Consumer manual ACK sau commit; lỗi tạm retry tối đa 3 lần rồi DLQ; JSON/schema/domain command không hợp lệ đi DLQ trực tiếp. Retry/DLQ publish dùng persistent message, mandatory return và publisher confirm trước khi ACK delivery cũ. Replay từ DLQ phải giữ eventId.
 
@@ -158,10 +160,14 @@ test:integration cần Docker. Test tự tạo PostgreSQL 17 và RabbitMQ riêng
 
 Đã qua ngày 15/11/2026:
 - 11 test cấu hình.
-- 15 nhóm tích hợp: OpenAPI response/request, JWT/role, CRUD cả 17 operations, migration/seed lặp, duplicate event, concurrent confirm, stale version, time guards, cancellation, pending expiry, mandatory return, retry/DLQ, broker pause vượt timeout confirm, restart RabbitMQ/reconnect consumer và queue backlog khi consumer khác không chạy.
+- 16 nhóm tích hợp: OpenAPI response/request, JWT/role, CRUD cả 17 operations, migration/seed lặp, phòng riêng 10/12 chỗ và giải phóng khi hủy, duplicate event, concurrent confirm, stale version, time guards, cancellation, pending expiry, mandatory return, retry/DLQ, broker pause vượt timeout confirm, restart RabbitMQ/reconnect consumer và queue backlog khi consumer khác không chạy.
 - Typecheck, build host và Docker image.
 - npm audit: 0 lỗ hổng tại thời điểm kiểm tra.
 - Supabase thật: migration bổ sung + kết nối TLS.
 - Smoke read-only trực tiếp 3003 và qua gateway 8080: 4 GET public + 5 GET protected + 4 ca auth âm tính trên mỗi cổng. Token kiểm thử được ký offline bằng key Auth cung cấp; không thay thế test login Auth.
 
-Chưa chạy E2E với tiến trình Booking, Tracking, Notification và frontend của các bạn khác. Những service đó chưa được triển khai trong phạm vi này. Test outage chứng minh queue/outbox độc lập, không tuyên bố các consumer khác đã xử lý projection/email.
+Integration chung có `npm run platform:smoke` trong Infrastructure, chạy đủ sáu backend qua web-client: login, JWT/role, idempotency, confirm, cancel, projection, Tracking timeline, Notification preferences và email thật trong Mailpit. Các test outage riêng dùng broker tạm, không làm gián đoạn broker ứng dụng.
+
+## Đặt cọc bàn
+
+Migration ReservationDeposits bổ sung `deposit_required` và `operations.deposit_projection`. Request mới có cờ `depositRequired:true` không thể confirm nếu chưa có payment projection PAID đúng customer/party size. Consumer nhận `payment.deposit-updated.v1` chỉ từ payment-service, xử lý inbox/projection/state/outbox cùng transaction, chỉ tăng version. EXPIRED chuyển REQUESTED sang REJECTED với reason DEPOSIT_EXPIRED, kể cả event tới trước booking. Yêu cầu cũ không có cờ giữ luồng cũ. Yêu cầu tới khi slot đã đóng được ghi REJECTED để Payment đóng QR thay vì bị kẹt trong DLQ. Xem [quy trình](../payment-service/docs/deposit-flow.md).

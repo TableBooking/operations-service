@@ -57,9 +57,9 @@ async function api(route,method='GET',payload,role='STAFF',rawToken) {
 }
 function event(type,id,data) { return {eventId:randomUUID(),eventType:type,schemaVersion:1,aggregateId:id,occurredAt:new Date().toISOString(),producer:'booking-service',correlationId:randomUUID(),data}; }
 async function send(e) { const {publish}=await import('../dist/messaging/messaging.service.js'); await publish(channel,'restaurant.events',e.eventType,Buffer.from(JSON.stringify(e))); }
-async function requested(size=4,slot=`${day}-dinner`) {
+async function requested(size=4,slot=`${day}-dinner`,details={}) {
   const id=randomUUID(); const customerId=randomUUID();
-  const e=event('booking.requested.v1',id,{customerId,email:'integration@example.test',slotId:slot,partySize:size});
+  const e=event('booking.requested.v1',id,{customerId,email:'integration@example.test',slotId:slot,partySize:size,...details});
   await send(e);
   await until(async()=> (await db.query('SELECT 1 FROM operations.reservations WHERE id=$1',[id])).rowCount);
   return {id,customerId,event:e};
@@ -87,7 +87,7 @@ before(async()=> {
     JWT_ISSUER:'restaurant-auth',JWT_AUDIENCE:'restaurant-api',
     RABBITMQ_URL:`amqp://operations_test:${secret}@localhost:${mqPort}`,RABBITMQ_EXCHANGE:'restaurant.events',RABBITMQ_QUEUE:'operations.requests.q',
   });
-  assert.match(runDatabase('migrate'),/applied: 2/);
+  assert.match(runDatabase('migrate'),/applied: 5/);
   assert.match(runDatabase('migrate'),/applied: 0/);
   runDatabase('seed'); runDatabase('seed');
   db=new pg.Pool({connectionString:process.env.DATABASE_URL,max:5});
@@ -103,6 +103,16 @@ before(async()=> {
   connection=await amqp.connect(process.env.RABBITMQ_URL);
   connection.on('error',()=>{});
   channel=await connection.createConfirmChannel(); channel.on('error',()=>{});
+  // Infrastructure owns these independent downstream queues. Provision them
+  // as the test administrator; the Operations runtime must not create them.
+  for (const [queue,keys] of [
+    ['booking.lifecycle.q',['booking.state-changed.v1','booking.cancellation-rejected.v1']],
+    ['tracking.lifecycle.q',['booking.state-changed.v1']],
+    ['notification.lifecycle.q',['booking.state-changed.v1']],
+  ]) {
+    await channel.assertQueue(queue,{durable:true,arguments:{'x-dead-letter-exchange':'restaurant.dlx','x-dead-letter-routing-key':queue}});
+    for (const key of keys) await channel.bindQueue(queue,'restaurant.events',key);
+  }
 },{timeout:180000});
 beforeEach(()=>{now='2035-01-01T00:00:00Z';});
 after(async()=> {
@@ -121,12 +131,43 @@ test('public APIs conform to HTTP contract and availability does not reserve',as
     const result=await api(route,'GET',undefined,null); assert.equal(result.status,200); schema(type,result.body);
   }
   const count=(await api(`/availability?date=${day}&slotCode=dinner&partySize=4`)).body.availableTableCount;
-  assert.equal(count,3);
+  assert.equal(count,14);
   assert.equal((await db.query('SELECT count(*)::int AS n FROM operations.table_allocations')).rows[0].n,0);
   assert.equal((await api('/slots?date=2035-02-30')).status,400);
   assert.equal((await api(`/availability?date=${day}&slotCode=dinner&partySize=13`)).status,400);
   assert.equal((await api(`/slots?date=${day}&extra=x`)).status,400);
 });
+test('idempotent demo catalog has one 8-person room downstairs and two 12-person rooms upstairs',async()=> {
+  const catalog=await api('/operations/tables');
+  for(const [tableId,size,floor] of [['P01',8,1],['P02',12,2],['P03',12,2]]) {
+    const table=catalog.body.find(item=>item.id===tableId);
+    assert.equal(table.areaId,'private');
+    assert.equal(table.capacity,size);
+    assert.equal(table.floor,floor);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM operations.dining_tables WHERE id=$1',[tableId])).rows[0].n,1);
+    const reservation=await requested(size,'2035-02-01-dinner');
+    assert.equal((await act(reservation.id,'confirm',1,{tableId:'T03'})).status,409);
+    const confirmed=await act(reservation.id,'confirm',1,{tableId});
+    assert.equal(confirmed.status,200);
+    assert.equal(confirmed.body.tableId,tableId);
+    assert.equal(confirmed.body.state,'CONFIRMED');
+    assert.equal((await act(reservation.id,'cancel',2,{reason:'Large-group test complete'})).status,200);
+    assert.equal((await db.query('SELECT released_at IS NOT NULL AS released FROM operations.table_allocations WHERE booking_id=$1',[reservation.id])).rows[0].released,true);
+  }
+});
+
+test('revised SVG plan updates normalized table positions and preserves seating inventory',async()=> {
+  const catalog=(await api('/operations/tables')).body;
+  assert.equal(catalog.length,17);
+  for (const [id,floor,x,y,capacity] of [
+    ['T01',1,387,312,2],['T04',1,104,312,4],['P01',1,660,146,8],
+    ['P02',2,225,166,12],['P03',2,588,166,12],['T14',2,679,421,6],
+  ]) {
+    const table=catalog.find(t=>t.id===id);
+    assert.deepEqual({floor:table.floor,x:table.x,y:table.y,capacity:table.capacity},{floor,x,y,capacity});
+  }
+});
+
 test('all protected route families verify JWT and roles locally',async()=> {
   for (const route of ['/operations/reservations','/operations/tables','/operations/areas','/operations/slot-configs',`/operations/stats/summary?date=${day}`]) {
     assert.equal((await api(route,'GET',undefined,null)).status,401);
@@ -137,6 +178,32 @@ test('all protected route families verify JWT and roles locally',async()=> {
   }
   assert.equal((await api('/operations/areas','POST',{id:'denied',name:'Denied'},'STAFF')).status,403);
   assert.equal((await api(`/operations/stats/summary?date=${day}`)).status,403);
+});
+
+test('multiple selected tables persist, allocate atomically, prevent conflicts and all release on cancellation',async()=> {
+  const slot='2035-03-01-dinner';
+  const first=await requested(6,slot,{requestedTableIds:['T01','T02']});
+  const detail=(await api(`/operations/reservations/${first.id}`)).body;
+  assert.deepEqual(detail.requestedTableIds,['T01','T02']);
+  for (const ids of [['T01','T04'],['T01','T11'],['P01','P02'],['T01','P01'],['T01'],['missing']]) {
+    assert.equal((await act(first.id,'confirm',1,{tableIds:ids})).status,409);
+  }
+  assert.equal((await act(first.id,'confirm',1,{tableIds:['T01','T01']})).status,400);
+  const confirmed=await act(first.id,'confirm',1,{tableIds:['T01','T02']});
+  assert.equal(confirmed.status,200);assert.deepEqual(confirmed.body.tableIds,['T01','T02']);
+  schema('TransitionResult',confirmed.body);
+  const plan=(await api('/availability?date=2035-03-01&slotCode=dinner&partySize=6','GET',undefined,null)).body;
+  for (const id of ['T01','T02']) assert.equal(plan.tables.find(t=>t.id===id).available,false);
+  assert.equal(JSON.stringify(plan).includes(first.customerId),false);
+  const second=await requested(6,slot);
+  // T03 is inserted first; the later conflicting T02 must roll the whole transaction back.
+  assert.equal((await act(second.id,'confirm',1,{tableIds:['T02','T03']})).status,409);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM operations.table_allocations WHERE booking_id=$1',[second.id])).rows[0].n,0);
+  assert.equal((await act(first.id,'cancel',2,{reason:'Multi-table test complete'})).status,200);
+  const released=(await db.query('SELECT released_at FROM operations.table_allocations WHERE booking_id=$1',[first.id])).rows;
+  assert.equal(released.length,2);assert.ok(released.every(r=>r.released_at));
+  assert.equal((await act(second.id,'confirm',1,{tableIds:['T01','T02']})).status,200);
+  assert.equal((await act(second.id,'cancel',2,{reason:'Cleanup'})).status,200);
 });
 test('manager CRUD covers areas, tables and slot configs with strict validation',async()=> {
   let r=await api('/operations/areas','POST',{id:'test-area',name:'Test area'},'MANAGER'); assert.equal(r.status,201); schema('Area',r.body);
@@ -185,6 +252,31 @@ test('confirm validates capacity, reason, state, stale version; concurrent table
   assert.equal((await api('/operations/slot-configs/dinner','PATCH',{startsAtLocal:'18:30'},'MANAGER')).status,409);
   const rejected=await requested(); assert.equal((await act(rejected.id,'reject',1,{reason:'No suitable table'})).status,200);
 });
+test('deposit projection gates confirmation and ignores older payment versions',async()=> {
+  const r=await requested(2,'2035-02-10-dinner',{depositRequired:true});
+  const unpaid=await act(r.id,'confirm',1,{tableId:'T03'});
+  assert.equal(unpaid.status,409); assert.equal(unpaid.body.code,'DEPOSIT_REQUIRED');
+  const paid={...event('payment.deposit-updated.v1',r.id,{customerId:r.customerId,partySize:2,amountVnd:100000,status:'PAID'}),producer:'payment-service',aggregateVersion:2};
+  await send(paid);
+  await until(async()=> (await db.query('SELECT status FROM operations.deposit_projection WHERE booking_id=$1',[r.id])).rows[0]?.status==='PAID');
+  const stale={...paid,eventId:randomUUID(),aggregateVersion:1,data:{...paid.data,status:'PENDING'}};
+  await send(stale);
+  await until(async()=> (await db.query('SELECT 1 FROM operations.inbox_events WHERE event_id=$1',[stale.eventId])).rowCount);
+  assert.equal((await act(r.id,'confirm',1,{tableId:'T03'})).status,200);
+  assert.equal((await db.query('SELECT aggregate_version FROM operations.deposit_projection WHERE booking_id=$1',[r.id])).rows[0].aggregate_version,2);
+});
+test('payment events arriving before the booking preserve PAID and reject EXPIRED requests',async()=> {
+  for(const status of ['PAID','EXPIRED']) {
+    const id=randomUUID(),customerId=randomUUID();
+    const payment={...event('payment.deposit-updated.v1',id,{customerId,partySize:2,amountVnd:100000,status}),producer:'payment-service',aggregateVersion:2};
+    await send(payment);
+    await until(async()=> (await db.query('SELECT 1 FROM operations.deposit_projection WHERE booking_id=$1',[id])).rowCount);
+    await send(event('booking.requested.v1',id,{customerId,email:'payment-order@example.test',slotId:'2035-02-11-dinner',partySize:2,depositRequired:true}));
+    await until(async()=> (await db.query('SELECT state FROM operations.reservations WHERE id=$1',[id])).rows[0]?.state===(status==='PAID'?'REQUESTED':'REJECTED'));
+    if(status==='PAID') assert.equal((await act(id,'confirm',1,{tableId:'T03'})).status,200);
+    else assert.equal((await db.query('SELECT aggregate_version FROM operations.reservations WHERE id=$1',[id])).rows[0].aggregate_version,2);
+  }
+});
 test('check-in boundaries, seating and completion retain historical allocation',async()=> {
   const r=await requested(2,`${day}-lunch`); assert.equal((await act(r.id,'confirm',1,{tableId:'T01'})).status,200);
   now=`${day}T03:44:59Z`; assert.equal((await act(r.id,'check-in',2)).status,409); // lunch starts 11:15 local
@@ -196,6 +288,28 @@ test('check-in boundaries, seating and completion retain historical allocation',
   assert.equal((await api(`/operations/reservations/${r.id}`)).body.state,'SEATED');
   assert.equal((await act(r.id,'complete',4)).status,200);
   assert.equal((await db.query('SELECT released_at FROM operations.table_allocations WHERE booking_id=$1',[r.id])).rows[0].released_at,null);
+});
+test('guest details survive list/detail reads and all state counters reconcile with the total',async()=> {
+  const date='2035-03-01',slot=`${date}-dinner`;
+  const r=await requested(2,slot,{contactPhone:'0912345678',note:'Peanut allergy; contact the guest before service'});
+  const detail=(await api(`/operations/reservations/${r.id}`)).body;
+  assert.equal(detail.email,'integration@example.test');
+  assert.equal(detail.contactPhone,'0912345678');
+  assert.equal(detail.note,'Peanut allergy; contact the guest before service');
+  schema('Reservation',detail);
+  const list=(await api(`/operations/reservations?slotId=${slot}`)).body;
+  assert.equal(list.data.find(row=>row.bookingId===r.id).note,detail.note);
+  assert.equal((await act(r.id,'confirm',1,{tableId:'T01'})).status,200);
+  now=`${date}T10:30:00Z`;
+  assert.equal((await act(r.id,'check-in',2)).status,200);
+  assert.equal((await act(r.id,'seat',3,{tableId:'T01'})).status,200);
+  const declined=await requested(2,slot);
+  assert.equal((await act(declined.id,'reject',1,{reason:'Guest chose another date'})).status,200);
+  await requested(2,slot);
+  const summary=(await api(`/operations/stats/summary?date=${date}`,'GET',undefined,'MANAGER')).body;
+  schema('StatsSummary',summary);
+  assert.equal(summary.seated,1);assert.equal(summary.rejected,1);assert.equal(summary.requested,1);
+  assert.equal(['requested','confirmed','checkedIn','seated','completed','cancelled','rejected','noShow'].reduce((sum,key)=>sum+summary[key],0),summary.total);
 });
 test('no-show observes grace boundary and releases allocation',async()=> {
   const r=await requested(2,`${day}-lunch`); // T03 is separate from completed T01
