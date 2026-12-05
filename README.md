@@ -171,3 +171,9 @@ Integration chung có `npm run platform:smoke` trong Infrastructure, chạy đ�
 ## Đặt cọc bàn
 
 Migration ReservationDeposits bổ sung `deposit_required` và `operations.deposit_projection`. Request mới có cờ `depositRequired:true` không thể confirm nếu chưa có payment projection PAID đúng customer/party size. Consumer nhận `payment.deposit-updated.v1` chỉ từ payment-service, xử lý inbox/projection/state/outbox cùng transaction, chỉ tăng version. EXPIRED chuyển REQUESTED sang REJECTED với reason DEPOSIT_EXPIRED, kể cả event tới trước booking. Yêu cầu cũ không có cờ giữ luồng cũ. Yêu cầu tới khi slot đã đóng được ghi REJECTED để Payment đóng QR thay vì bị kẹt trong DLQ. Xem [quy trình](../payment-service/docs/deposit-flow.md).
+
+## Shared contracts (1.0.0)
+
+Event validation và các kiểu event dùng `@tablebooking/contracts` từ https://github.com/TableBooking/shared-contracts. Gói được khóa tại `vendor/tablebooking-contracts-1.0.0.tgz` và package-lock.json để `npm ci`/Docker build độc lập, không cần source của service khác hoặc GitHub token trong image. Commit cả file vendor khi bàn giao.
+
+Schema JSON còn trong repo là snapshot cũ; runtime event validator đã chuyển sang package. Sửa schema tại shared-contracts, chạy tests, phát hành phiên bản mới rồi nâng từng service theo kế hoạch consumer trước producer. Không sửa snapshot local để thay đổi wire contract. Quyền JWT/ownership, kiểm tra producer, state machine và outbox/inbox vẫn do service này xử lý.
